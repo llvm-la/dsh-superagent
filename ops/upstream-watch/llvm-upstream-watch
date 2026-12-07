@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""llvm-upstream-watch(形态3): 上游 GitHub 的 LoongArch issue → 内部 GitLab 镜像 issue。
+
+GitHub 仅作只读数据源(匿名或只读 token),不产生任何写操作、不需要 GitHub 账号进入系统;
+镜像 issue 直接在内部 GitLab 创建,dsh-superagent(单部署,GitLab Source)从那里接单。
+幂等:游标 + 已镜像清单持久化于 STATE;每创建一单即落盘,中断后重跑不重复、不丢。
+依赖:python3 + curl;GitLab 账号需对该项目有开 issue 权限(Reporter 即可),token 需 api/read_api scope。
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+from urllib.parse import quote
+
+UPSTREAM = os.environ.get("UPSTREAM", "llvm/llvm-project")
+GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "")            # 可选:匿名 60 次/时,带 token 5000 次/时
+GITLAB_URL = os.environ.get("GITLAB_URL", "").rstrip("/")    # 例:https://gitlab.internal.example
+GITLAB_PROJECT = os.environ.get("GITLAB_PROJECT", "")        # 例:loongarch/llvm-project(路径或数字 id)
+GITLAB_TOKEN = os.environ.get("GITLAB_TOKEN", "")            # 必填,Private Token
+GITLAB_LABELS = os.environ.get("GITLAB_LABELS", "")          # 可选,逗号分隔;项目里需已存在
+STATE = Path(os.environ.get("STATE", "/var/lib/llvm-upstream-watch/state.json"))
+LABELS = {s.strip().lower() for s in os.environ.get("LABELS", "loongarch").split(",") if s.strip()}
+PATTERN = re.compile(os.environ.get(
+    "PATTERN", r"loongarch|loongson|la464|la664|la364|3a5000|3a6000|3c5000|2k1000|2k2000"), re.I)
+BODY_LIMIT = int(os.environ.get("BODY_LIMIT", "3000"))
+PAGES = int(os.environ.get("PAGES", "3"))
+
+
+def curl_json(url: str, *extra: str, headers: dict[str, str] | None = None) -> dict:
+    cmd = ["curl", "-sS", "-f", "-H", "Accept: application/json"]
+    for k, v in (headers or {}).items():
+        cmd += ["-H", f"{k}: {v}"]
+    r = subprocess.run(cmd + list(extra) + [url], capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.exit(f"curl {url} failed ({r.returncode}): {r.stderr.strip()[:400]}")
+    return json.loads(r.stdout)
+
+
+def github_issues(page: int) -> list[dict]:
+    headers = {"Authorization": f"Bearer {GITHUB_TOKEN}"} if GITHUB_TOKEN else {}
+    return curl_json(
+        f"https://api.github.com/repos/{UPSTREAM}/issues?state=open&sort=created"
+        f"&direction=desc&per_page=100&page={page}", headers=headers)
+
+
+def gitlab_create_issue(title: str, description: str) -> str:
+    if not (GITLAB_URL and GITLAB_PROJECT and GITLAB_TOKEN):
+        sys.exit("GITLAB_URL / GITLAB_PROJECT / GITLAB_TOKEN are required")
+    project = quote(GITLAB_PROJECT, safe="") if not GITLAB_PROJECT.isdigit() else GITLAB_PROJECT
+    url = f"{GITLAB_URL}/api/v4/projects/{project}/issues"
+    extra: list[str] = []
+    if GITLAB_LABELS:
+        extra += ["--data-urlencode", f"labels={GITLAB_LABELS}"]
+    r = subprocess.run(
+        ["curl", "-sS", "-f", "-X", "POST",
+         "-H", f"PRIVATE-TOKEN: {GITLAB_TOKEN}", "--data-urlencode", f"title={title}",
+         "--data-urlencode", f"description={description}", *extra, url],
+        capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.exit(f"gitlab create issue failed ({r.returncode}): {r.stderr.strip()[:400]} {r.stdout[:400]}")
+    issue = json.loads(r.stdout)
+    return issue["web_url"]
+
+
+def load() -> dict:
+    try:
+        return json.loads(STATE.read_text())
+    except Exception:
+        return {}
+
+
+def save(st: dict) -> None:
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(st, ensure_ascii=False, indent=1))
+    tmp.replace(STATE)
+
+
+def match(issue: dict) -> str | None:
+    labels = {l["name"].lower() for l in issue.get("labels", [])}
+    if labels & LABELS:
+        return f"label {sorted(labels & LABELS)[0]}"
+    text = f'{issue.get("title", "")}\n{issue.get("body") or ""}'
+    if PATTERN.search(text):
+        return "keyword"
+    return None
+
+
+def mirror_description(issue: dict, why: str) -> str:
+    labels = ", ".join(l["name"] for l in issue.get("labels", [])) or "—"
+    return (
+        f"上游 LLVM issue 镜像(自动同步,命中:{why})。\n\n"
+        f"- 上游: {issue['html_url']}\n"
+        f"- 上游作者: {issue['user']['login']}\n"
+        f"- 创建: {issue['created_at']}\n"
+        f"- 上游标签: {labels}\n\n"
+        "## 处理要求\n\n"
+        "修复者请先独立确认这确属 LoongArch 后端缺陷:\n\n"
+        "1. 确认成立 → 按内部流程在本仓库修复,开 MR 关联本 issue,完成后在此说明根因与修复;\n"
+        "2. 不属 LoongArch、无法复现或上游行为符合预期 → 关闭本 issue 并评论注明原因;\n"
+        "3. 改动仅停留在内部,不在上游回复。\n\n"
+        "---\n\n"
+        f"## 上游原文\n\n{issue.get('title', '')}\n\n{(issue.get('body') or '')[:BODY_LIMIT]}")
+
+
+def main() -> None:
+    st = load()
+    if st.get("cursor") is None:  # 首次运行:游标从当下开始,不回填历史
+        save({**st, "cursor": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+        print("first run: cursor set to now; not backfilling history")
+        return
+    cursor: str = st["cursor"]
+    seen: set[int] = set(st.get("seen", []))
+    mirrors: dict[int, str] = {int(k): v for k, v in st.get("mirrors", {}).items()}
+
+    candidates: list[dict] = []
+    newest = cursor
+    for page in range(1, PAGES + 1):
+        issues = github_issues(page)
+        if not issues:
+            break
+        for issue in issues:
+            if issue.get("pull_request") is not None:  # list 端点会混入 PR
+                continue
+            number, created = issue["number"], issue["created_at"]
+            if created <= cursor or number in seen:
+                continue
+            issue["_why"] = match(issue) or ""
+            if issue["_why"]:
+                candidates.append(issue)
+            seen.add(number)
+            newest = max(newest, created)
+        if issues[-1]["created_at"] <= cursor:
+            break
+    candidates.reverse()  # 最老优先,与游标推进方向一致
+
+    for issue in candidates:
+        number = issue["number"]
+        title = f"[upstream #{number}] {issue['title']}"
+        if len(title) > 250:
+            title = title[:247] + "…"
+        url = gitlab_create_issue(title, mirror_description(issue, issue["_why"]))
+        mirrors[number] = url
+        print(f"mirrored upstream #{number} -> {url}")
+        save({**st, "cursor": max(cursor, newest), "seen": sorted(seen), "mirrors": mirrors})  # 每单即存,断点安全
+
+    save({**st, "cursor": newest, "seen": sorted(seen), "mirrors": mirrors})
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,18 @@
+# llvm-upstream-watch(形态3)配置 —— systemd EnvironmentFile
+# GitHub 只读:匿名 60 次/小时;填一个只读 token 提升到 5000 次/小时(任意 GitHub 账号,无需进系统)
+UPSTREAM=llvm/llvm-project
+GITHUB_TOKEN=
+
+# 内部 GitLab(镜像 issue 的落点,必填)
+GITLAB_URL=https://gitlab.internal.example
+GITLAB_PROJECT=loongarch/llvm-project
+GITLAB_TOKEN=
+# 镜像 issue 打的 label(需在项目里预先建好,留空则不打)
+GITLAB_LABELS=upstream,loongarch
+
+# 状态文件(游标 + 已镜像清单;每单即存,中断安全)
+STATE=/var/lib/llvm-upstream-watch/state.json
+
+# LoongArch 判定:上游 label 命中任一,或标题/正文命中正则
+LABELS=loongarch
+PATTERN=loongarch|loongson|la464|la664|la364|3a5000|3a6000|3c5000|2k1000|2k2000

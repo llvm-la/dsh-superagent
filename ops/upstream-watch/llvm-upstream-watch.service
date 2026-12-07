@@ -1,0 +1,12 @@
+[Unit]
+Description=Mirror LoongArch-related upstream LLVM issues directly into internal GitLab (dsh-superagent feed)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/llvm-upstream-watch
+EnvironmentFile=/etc/llvm-upstream-watch.conf
+# gh 的登录环境;用 root 或专用用户取决于 gh 在该用户下已登录
+User=llvm-watch
+Group=llvm-watch
