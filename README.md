@@ -34,6 +34,17 @@ Read the numbered documents in order; each builds only on the ones before it.
 
 `pnpm check` runs the typecheck, the tests and the build.
 
+## 本地部署说明(LoongArch 内网)
+
+This copy extends the upstream prototype for an internal GitLab-only deployment; it is not the jwangkun fork and not identical to it.
+
+- **GitLab Source** (`src/sources/gitlab.ts`): reads an internal GitLab project (todos, issue/MR streams, notes, replies) through a `glab` wrapper pinned to the internal host. Todo consumption marks todos done (a pending todo suppresses fresh ones) and a todo only names a Thread whose notes are then read behind a per-Thread cursor; on GitLab 16.6 note-mention todos carry an empty `note_id`.
+- **Shared-account mode**, ported from the jwangkun fork: a message the agent's own account writes that *starts* with its mention is an explicit request (`selfRequest`); its other messages stay ignored. Ported to the GitHub Source and mirrored in the GitLab Source and `prompts/dispatch.md`.
+- **LAN binding**: `manageableHost` accepts loopback and RFC1918 addresses for the panel (upstream binds loopback only).
+- **loongarch64 build**: `scripts/build-esbuild.mjs` produces the same `lib/` layout with esbuild (rolldown has no loong64 target); `ops/upstream-watch/` holds the GitHub→GitLab mirror script and its systemd units.
+- **Reply channel**: the GitLab Channel sends through the configured `cli` (the wrapper), not a bare `glab`, and uses glab's `-f` flag (`--data-urlencode` is a gh flag).
+- The worker environment (`PATH`, `GIT_CONFIG_GLOBAL`) applies only for the setup check, also ported from the fork.
+
 ## License
 
 [MIT](LICENSE)

@@ -3,3 +3,7 @@ lib/
 .artifacts/
 .env
 coverage/
+
+# 本地部署产物
+backups/
+*.tgz

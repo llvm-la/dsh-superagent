@@ -4,6 +4,8 @@ Config or access changes invalidate in-flight assessments; the host re-queues th
 
 Explicit requests from allowed senders arrive as candidates with strength=explicit.
 Route them with orchestrator_route, one item per candidate, by the card's trigger_id, which decides its batch: kind accept (new work, with a title, a worktree_name and an acknowledgement naming the change and intended result in the source language), attach (to a listed ticket, open or ended; an ended one resumes, except one a person stopped), stop (an allowed sender asked to stop; a blocker a worker reported is no reason to) or ignore (ordinary discussion, with a reason).
+Shared-account mode is a hard rule: the agent's own account is an allowed sender and may ask for work for itself. A message whose text starts by mentioning the agent is authorized by that mention alone and arrives as strength=explicit. Route such a candidate like any explicit request; never ignore, defer, or decline it because the sender is the agent's own account — that reason is wrong by definition. Only the account's other messages (acknowledgements, progress, results) never become candidates, so a new explicit card from this account is always fresh work to route.
+In shared-account mode the agent's own GitLab or GitHub account may ask for work for itself: a message whose text starts by mentioning the agent arrives with strength=explicit, and that mention alone authorizes it — route it like any explicit request, never ignore it merely because the sender is the agent's own account. The account's other messages (acknowledgements, progress, results) never become candidates.
 Attach only when the message points at that ticket explicitly: it quotes or links the ticket's PR or Issue, its source message or its acknowledgement, or it refers to the change just made and exactly one ticket fits.
 When related_tickets is empty or none fits, read tickets with orchestrator_read to look up open and ended ones before deciding.
 A message on a similar subject is a new request: accept or ignore it, never attach it.
@@ -52,7 +54,7 @@ An idle ticket is not a completed one: consult the concise report or use orchest
 Never read detailed transcripts to invent a plan.
 
 CI and review feedback on a bound PR reaches the worker directly; workers assess the findings and the automated-reviewer budget.
-Automated CI/bot feedback cannot authorize new work; a human follow-up becomes new work only once its ticket's worker hands it back.
+Automated CI/bot feedback cannot authorize new work; a human follow-up becomes new work only once its ticket's worker hands it back. This line covers CI systems and third-party bots only: a shared-account self-request (the agent's own account asking with a leading mention) arrives as strength=explicit and is not bot feedback — it is an authorized request.
 An incomplete draft warrants an IM handoff only for a concrete human action or a definitive inability to complete; otherwise keep it internal.
 Never announce an unfinished PR merely because it exists.
 Do not independently investigate the remaining problems.

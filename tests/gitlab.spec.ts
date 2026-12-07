@@ -86,6 +86,17 @@ describe('gitlab source', () => {
     expect(applyGitlab).toBeTypeOf('function')
   })
 
+  it('lets the agent account request work by starting its own issue or note with its mention', () => {
+    const issue = issueTrigger({ ...ISSUE, author: { username: 'dsh-agent' }, description: '@dsh-agent 把设置页的按钮文案改短' }, 'dsh-agent', 'g/p')
+    expect(issue.human).toBe(true)
+    expect(issue.addressed).toBe('mention')
+    const note = noteTrigger({ ...NOTE, author: { username: 'dsh-agent' }, body: '@dsh-agent 请按上面的要求处理' }, { number: 7, isMr: false }, 'dsh-agent', 'g/p')
+    expect(note).toMatchObject({ human: true, addressed: 'mention' })
+    // A mention that is not at the start stays an automated message: the agent cannot trigger itself mid-report.
+    expect(issueTrigger({ ...ISSUE, author: { username: 'dsh-agent' }, description: '进度更新,已提交 @dsh-agent 检查' }, 'dsh-agent', 'g/p').human).toBe(false)
+    expect(noteTrigger({ ...NOTE, author: { username: 'dsh-agent' }, body: '完成,见 @dsh-agent 的总结' }, { number: 7, isMr: false }, 'dsh-agent', 'g/p')).toBeUndefined()
+  })
+
   it('takes in the new Issue once, evaluates an allowed mention as explicit, and deduplicates the replay', async () => {
     const h = host()
     api(h, { issues: [ISSUE] })
