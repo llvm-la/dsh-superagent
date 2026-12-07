@@ -54,8 +54,11 @@ export interface Deployment extends Machine {
   repository: string
   github: { cli: string; login: string; noreply: string }
   feishu?: FeishuBot
+  /** Optional worker-side GitLab access: a `glab` shim, a credential helper for the instance and the commit identity. */
+  gitlab?: GitlabWorkerAccount
 }
 export interface FeishuBot { cli: string; appId: string; brand: 'feishu' | 'lark'; botId: string; name: string }
+export interface GitlabWorkerAccount { cli: string; url: string; login: string; email: string }
 
 /** Resolve a command name or absolute path to an executable file, ignoring the worker shim directory. */
 export function executable(name: string, path: string, exclude?: string): string {
@@ -103,6 +106,18 @@ export async function resolveDeployment(machine: Machine, github: unknown, probe
   const repository = access.name
   if (access.push !== true) throw new SetupError('repositoryReadOnly', { account: agent.login, repository })
   return { ...machine, repository, github: { cli, login: agent.login, noreply: `${agent.id}+${agent.login}@users.noreply.github.com` } }
+}
+
+/** Resolves the worker's GitLab push identity from the Source's CLI wrapper; absent without a GitLab Source. */
+export async function resolveGitlabWorker(machine: Machine, config: unknown, probe: Probe, path = process.env.PATH ?? ''): Promise<GitlabWorkerAccount | undefined> {
+  const source = (config ?? {}) as { cli?: string; url?: string }
+  if (!source.cli || !source.url) return undefined
+  const cli = executable(source.cli, path, workerBin(machine.stateDir))
+  const user = parsed(z.object({ username: z.string().regex(/^[A-Za-z0-9_.\-]+$/), id: z.number().int().positive() }),
+    await probe([cli, 'api', 'user']).catch((error: unknown) => { throw new SetupError('agentCliSignedOut', { output: reason(error) }) }))
+  if (!user) throw new SetupError('agentCliNoAccount')
+  const origin = new URL(source.url).origin
+  return { cli, url: origin, login: user.username, email: `${user.id}-${user.username}@users.noreply.${new URL(origin).hostname}` }
 }
 
 const AuthStatus = z.object({ appId: z.string().regex(/^cli_[A-Za-z0-9]+$/), brand: z.enum(['feishu', 'lark']).default('feishu'), identities: z.object({ bot: z.object({ status: z.string() }) }) })
