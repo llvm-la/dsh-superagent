@@ -72,13 +72,21 @@ export const gitlabChannel = (ref: Ref, project: string, url?: string): ChannelR
 /** GitLab mentions are `@username` word-bounded, case-insensitive. */
 const mentions = (text: string, username: string): boolean =>
   new RegExp(`(?:^|[^a-zA-Z0-9_@])@${escapeRegExp(username)}(?![a-zA-Z0-9_-])`, 'i').test(text)
-const authorOf = (user: { username: string }, agent: string) =>
-  ({ actor: { source: SOURCE, id: user.username }, human: !sameName(user.username, agent) })
+/**
+ * A request the agent's own account writes to itself: the message starts by mentioning the agent
+ * (the jwangkun fork's shared-account mode, ported for mirror issues opened by the agent account).
+ * Only a message that starts with the mention counts, so the agent's own acknowledgements and
+ * results (which never start with a mention) cannot turn into new requests.
+ */
+const selfRequest = (text: string | null | undefined, login: string): boolean =>
+  new RegExp(`^\\s*@${escapeRegExp(login)}(?![a-zA-Z0-9_-])`, 'i').test(text ?? '')
+const authorOf = (user: { username: string }, agent: string, selfRequested = false) =>
+  ({ actor: { source: SOURCE, id: user.username }, human: !sameName(user.username, agent) || selfRequested })
 
 /** The Trigger of a newly created Issue's title and body; the ID moves with `updated_at` so an edit ingests once. */
 export function issueTrigger(issue: GitlabIssue, agent: string, project: string): Trigger {
   return { id: key('gitlab-issue', String(issue.iid), issue.updated_at ?? issue.created_at), source: SOURCE,
-    threads: [{ source: SOURCE, id: String(issue.iid) }], ...authorOf(issue.author, agent),
+    threads: [{ source: SOURCE, id: String(issue.iid) }], ...authorOf(issue.author, agent, selfRequest(issue.description, agent)),
     at: issue.created_at, text: [issue.title, issue.description ?? ''].filter(Boolean).join('\n\n'),
     ...(mentions(`${issue.title}\n${issue.description ?? ''}`, agent) ? { addressed: 'mention' as const } : {}),
     channel: gitlabChannel({ number: issue.iid, isMr: false }, project, issue.web_url),
@@ -89,7 +97,7 @@ export function issueTrigger(issue: GitlabIssue, agent: string, project: string)
 /** The Trigger of a newly opened merge request. */
 export function mrTrigger(mr: GitlabMr, agent: string, project: string): Trigger {
   return { id: key('gitlab-mr', String(mr.iid), mr.updated_at ?? mr.created_at), source: SOURCE,
-    threads: [{ source: SOURCE, id: String(mr.iid) }], ...authorOf(mr.author, agent),
+    threads: [{ source: SOURCE, id: String(mr.iid) }], ...authorOf(mr.author, agent, selfRequest(mr.description, agent)),
     at: mr.created_at, text: [mr.title, mr.description ?? ''].filter(Boolean).join('\n\n'),
     ...(mentions(`${mr.title}\n${mr.description ?? ''}`, agent) ? { addressed: 'mention' as const } : {}),
     channel: gitlabChannel({ number: mr.iid, isMr: true }, project, mr.web_url),
@@ -97,12 +105,13 @@ export function mrTrigger(mr: GitlabMr, agent: string, project: string): Trigger
     meta: { kind: 'mr', number: mr.iid, branch: mr.source_branch, project } }
 }
 
-/** The Trigger of one note; the agent's own notes produce none. */
+/** The Trigger of one note; the agent's own notes produce none unless they start by mentioning the agent. */
 export function noteTrigger(note: GitlabNote, ref: Ref, agent: string, project: string): Trigger | undefined {
-  if (sameName(note.author.username, agent)) return undefined
+  const self = selfRequest(note.body, agent)
+  if (sameName(note.author.username, agent) && !self) return undefined
   const at = note.updated_at ?? note.created_at
   return { id: key('gitlab-note', ref.isMr ? 'mr' : 'issue', String(ref.number), String(note.id), at), source: SOURCE,
-    threads: [{ source: SOURCE, id: String(ref.number) }], ...authorOf(note.author, agent), at,
+    threads: [{ source: SOURCE, id: String(ref.number) }], ...authorOf(note.author, agent, self), at,
     text: note.body ?? '',
     ...(mentions(note.body ?? '', agent) ? { addressed: 'mention' as const } : {}),
     channel: gitlabChannel(ref, project),
@@ -212,23 +221,21 @@ async function pollTodos(ctx: SourceContext, config: GitlabConfig, agent: string
     } else {
       const raw = await api(ctx, config, `projects/${enc(config.project)}/${type}/${iid}`, signal)
       // A Thread never seen before brings its body as the Trigger, as a new GitHub Issue does; later
-      // todos on the same Thread only read its notes, so the body is never re-delivered.
+      // todos on the same Thread only read its notes, so the body is never re-delivered. Whether the
+      // body counts as a human request — including one the agent account writes to itself starting
+      // with the mention — the trigger builders decide.
       const seen = ctx.state.get(KV_GITLAB.notes(String(iid))) !== undefined
       if (kind === 'mr') {
         const parsed = MrSchema.safeParse(raw)
         if (parsed.success) {
-          if (!seen && !sameName(parsed.data.author.username, agent)) {
-            await ctx.receive(mrTrigger(parsed.data, agent, config.project))
-          }
+          if (!seen) await ctx.receive(mrTrigger(parsed.data, agent, config.project))
           ctx.threads.describe(`gitlab:${iid}`, { label: parsed.data.title, url: parsed.data.web_url,
             facts: { branch: { value: parsed.data.source_branch } } })
         }
       } else {
         const parsed = IssueSchema.safeParse(raw)
         if (parsed.success) {
-          if (!seen && !sameName(parsed.data.author.username, agent)) {
-            await ctx.receive(issueTrigger(parsed.data, agent, config.project))
-          }
+          if (!seen) await ctx.receive(issueTrigger(parsed.data, agent, config.project))
           ctx.threads.describe(`gitlab:${iid}`, { label: parsed.data.title, url: parsed.data.web_url })
         }
       }
@@ -254,7 +261,8 @@ async function pollIssueStream(ctx: SourceContext, config: GitlabConfig, agent: 
     + `&updated_after=${encodeURIComponent(since)}&per_page=100`, signal) as unknown[]
   for (const issue of validItems(IssueSchema, items)) {
     if (signal?.aborted) throw new Error('The GitLab Source stopped during the poll')
-    if (sameName(issue.author.username, agent) || !fresh(issue.created_at, started)) continue
+    if (!selfRequest(issue.description, agent) && sameName(issue.author.username, agent)) continue
+    if (!fresh(issue.created_at, started)) continue
     await ctx.receive(issueTrigger(issue, agent, config.project))
     ctx.threads.describe(`gitlab:${issue.iid}`, { label: issue.title, url: issue.web_url })
   }
@@ -274,7 +282,8 @@ async function pollMrStream(ctx: SourceContext, config: GitlabConfig, agent: str
     + `&sort=asc&updated_after=${encodeURIComponent(since)}&per_page=100`, signal) as unknown[]
   for (const mr of validItems(MrSchema, items)) {
     if (signal?.aborted) throw new Error('The GitLab Source stopped during the poll')
-    if (sameName(mr.author.username, agent) || !fresh(mr.created_at, started)) continue
+    if (!selfRequest(mr.description, agent) && sameName(mr.author.username, agent)) continue
+    if (!fresh(mr.created_at, started)) continue
     await ctx.receive(mrTrigger(mr, agent, config.project))
     ctx.threads.describe(`gitlab:${mr.iid}`, { label: mr.title, url: mr.web_url,
       facts: { branch: { value: mr.source_branch } } })
@@ -345,16 +354,20 @@ async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
 /** Hidden marker making an Outbox note retry idempotent, as the GitHub Channel's marker comment does. */
 const noteMarker = (id: string): string => `<!-- dsh-superagent:${id} -->`
 
-export async function sendNote(host: Pick<SourceContext, 'commands'>, message: OutboundMessage): Promise<'sent' | 'gone'> {
+export async function sendNote(host: Pick<SourceContext, 'commands'> & { config?: Record<string, unknown> }, message: OutboundMessage): Promise<'sent' | 'gone'> {
   const { number, kind, project } = message.channel.address
   if (!number || !project) throw new Error('Missing GitLab reply target')
+  // The configured CLI (usually the wrapper signed in as the agent account); bare `glab` would act as
+  // whatever account it finds and, without the wrapper's host pin, hit gitlab.com and answer 401.
+  const cli = typeof host.config?.cli === 'string' && host.config.cli ? host.config.cli : 'glab'
   const type = kind === 'mr' ? 'merge_requests' : 'issues'
   const path = `projects/${enc(project)}/${type}/${number}/notes`
   try {
     // A 404 on the marker read means the target is deleted or inaccessible, which can never receive the note again.
-    const existing = JSON.parse(await host.commands.run('glab', ['api', `${path}?per_page=100&sort=desc`])) as { body?: string }[]
+    const existing = JSON.parse(await host.commands.run(cli, ['api', `${path}?per_page=100&sort=desc`])) as { body?: string }[]
     if (existing.some(note => note.body?.includes(noteMarker(message.id)))) return 'sent'
-    await host.commands.run('glab', ['api', '--method', 'POST', '--data-urlencode',
+    // glab api takes raw string fields with `-f`; gh's `--data-urlencode` is not a glab flag.
+    await host.commands.run(cli, ['api', '--method', 'POST', '-f',
       `body=${message.text}\n\n${noteMarker(message.id)}`, path])
     return 'sent'
   } catch (error) {
