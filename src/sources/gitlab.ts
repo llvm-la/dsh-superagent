@@ -2,8 +2,11 @@
  * One project per instance, addressed through a `glab` CLI wrapper signed in to the agent's GitLab account
  * (the analogue of the GitHub Source's `gh` wrapper). Todos play notifications; per-stream cursors follow
  * `updated_after`; subscribed Threads read their notes; followed MRs close their Tickets on merge or close.
- * Skeleton scope: no pipeline CI yet (`observeCi` keeps its admission row but is not polled), notes are flat
- * (no discussion threads), and no cross-project MRs. Split into trigger/channel/loop modules as it grows. */
+ * Approvals of followed open MRs are polled: a human approval becomes a Trigger on the MR thread (the review
+ * verdict, as GitHub review events are), and a new push clears GitLab approvals, which re-arms the review round.
+ * MR binding/claim rules live in `gitlab-mr.ts` (the analogue of `github-pull.ts`). Skeleton scope: no pipeline
+ * CI yet (`observeCi` keeps its admission row but is not polled), notes are flat (no discussion threads), and
+ * no cross-project MRs. Split into trigger/channel/loop modules as it grows. */
 import { z } from 'zod'
 import type { Context } from '@deepseek-ai/cordis'
 import { key, type ChannelRef, type OutboundMessage, type ScopeResult, type Thread, type Trigger } from '../core/index.ts'
@@ -22,6 +25,8 @@ export const KV_GITLAB = {
   mrs: record<{ since: string; started: string }>('gitlab-mr-stream'),
   mrState: record<Record<string, string>>('gitlab-mr-state'),
   notes: family<number, [iid: string]>('gitlab-note-cursor:'),
+  /** Last-seen approver usernames of one followed open MR; a new human name emits the approval Trigger. */
+  approvals: family<string[], [iid: string]>('gitlab-approval-state:'),
 }
 
 const GitlabConfigSchema = z.object({
@@ -45,10 +50,15 @@ const IssueSchema = z.looseObject({
   created_at: z.string(), updated_at: z.string().nullish(), web_url: z.string(), author: UserSchema,
 })
 export type GitlabIssue = z.infer<typeof IssueSchema>
-const MrSchema = IssueSchema.extend({
+export const MrSchema = IssueSchema.extend({
   source_branch: z.string().default(''), merged_at: z.string().nullish(), closed_at: z.string().nullish(),
 })
 export type GitlabMr = z.infer<typeof MrSchema>
+/** GitLab's MR approvals endpoint: who approved. Per-approval times are absent, so Trigger IDs stamp detection time. */
+export const ApprovalsSchema = z.looseObject({
+  approved: z.boolean().nullish(),
+  approved_by: z.array(z.looseObject({ user: UserSchema })).nullish(),
+})
 /** A note; `system` marks GitLab's own bookkeeping notes, which never authorize work and never become Triggers. */
 const NoteSchema = z.looseObject({
   id: z.number(), body: z.string().nullish(), author: UserSchema, system: z.boolean().nullish(),
@@ -118,8 +128,8 @@ export function noteTrigger(note: GitlabNote, ref: Ref, agent: string, project: 
     meta: { kind: 'comment', number: ref.number, noteId: note.id, mr: ref.isMr, project } }
 }
 
-const enc = (project: string): string => project.includes('/') ? encodeURIComponent(project) : project
-const api = async (ctx: SourceContext, config: GitlabConfig, path: string, signal?: AbortSignal,
+export const enc = (project: string): string => project.includes('/') ? encodeURIComponent(project) : project
+export const api = async (ctx: SourceContext, config: GitlabConfig, path: string, signal?: AbortSignal,
   method?: 'POST'): Promise<unknown> =>
   JSON.parse(await ctx.commands.withSignal(signal).run(config.cli,
     method ? ['api', '--method', method, path] : ['api', path]))
@@ -128,7 +138,7 @@ const api = async (ctx: SourceContext, config: GitlabConfig, path: string, signa
 const gone = (error: unknown): boolean => error instanceof CliError && error.code === 404
 
 /** Resolves the agent's GitLab username through its wrapper, once per round. */
-async function agentLogin(ctx: SourceContext, config: GitlabConfig, signal?: AbortSignal): Promise<string> {
+export async function agentLogin(ctx: SourceContext, config: GitlabConfig, signal?: AbortSignal): Promise<string> {
   const user = await api(ctx, config, 'user', signal) as { username?: string }
   if (!user.username) throw new Error('glab api user returned no username')
   return user.username
@@ -181,7 +191,7 @@ export async function pollRound(ctx: SourceContext, signal?: AbortSignal): Promi
   try { await pollTodos(ctx, config, agent, signal) } catch (error) { failures.push(`todos: ${String(error)}`) }
   try { await pollIssueStream(ctx, config, agent, fresh, signal) } catch (error) { failures.push(`issues: ${String(error)}`) }
   try { await pollMrStream(ctx, config, agent, fresh, signal) } catch (error) { failures.push(`merge_requests: ${String(error)}`) }
-  try { await pollTicketMrs(ctx, config, signal) } catch (error) { failures.push(`mr closes: ${String(error)}`) }
+  try { await pollTicketMrs(ctx, config, agent, signal) } catch (error) { failures.push(`mr closes: ${String(error)}`) }
   try { await pollThreads(ctx, SOURCE, () => !ctx.config(SOURCE),
     thread => pollThreadNotes(ctx, config, agent, thread, signal)) }
   catch (error) { failures.push(`threads: ${String(error)}`) }
@@ -293,8 +303,36 @@ async function pollMrStream(ctx: SourceContext, config: GitlabConfig, agent: str
   ctx.state.set(KV_GITLAB.mrs, { since: newest, started })
 }
 
+/** The Trigger of one human approval on an MR: the review verdict, routed to the ticket that follows the MR.
+ * The agent's own approvals never produce one (pollApprovals filters them), so the agent cannot approve its
+ * own work into a verdict; the ID stamps detection time, so a cleared-and-re-granted approval re-ingests. */
+export function approvalTrigger(iid: number, approver: string, project: string, at: string): Trigger {
+  return { id: key('gitlab-approval', String(iid), approver, at), source: SOURCE,
+    threads: [{ source: SOURCE, id: String(iid) }], actor: { source: SOURCE, id: approver }, human: true, at,
+    text: `人工评审通过:${approver} 在 MR !${iid} 上点了 approve。`,
+    channel: gitlabChannel({ number: iid, isMr: true }, project),
+    meta: { kind: 'approval', number: iid, mr: true, project, approver } }
+}
+
+/** Approvals of one followed open MR: a new human approver (never the agent account) emits the approval Trigger.
+ * A new push clears GitLab approvals; the shrunken list updates state silently, which re-arms the review round. */
+export async function pollApprovals(ctx: SourceContext, config: GitlabConfig, agent: string, iid: number,
+  signal?: AbortSignal): Promise<void> {
+  const key = String(iid)
+  const stored = ctx.state.get(KV_GITLAB.approvals(key)) ?? []
+  const parsed = ApprovalsSchema.parse(
+    await api(ctx, config, `projects/${enc(config.project)}/merge_requests/${iid}/approvals`, signal))
+  const by = (parsed.approved_by ?? []).map(item => item.user.username)
+  if (by.length === stored.length && by.every(name => stored.includes(name))) return
+  ctx.state.set(KV_GITLAB.approvals(key), by)
+  for (const username of by.filter(name => !stored.includes(name))) {
+    if (sameName(username, agent)) continue
+    await ctx.receive(approvalTrigger(iid, username, config.project, new Date().toISOString()))
+  }
+}
+
 /** Merge requests an open Ticket follows: a merged or closed one reports the close, which ends the Ticket when done. */
-async function pollTicketMrs(ctx: SourceContext, config: GitlabConfig, signal?: AbortSignal): Promise<void> {
+async function pollTicketMrs(ctx: SourceContext, config: GitlabConfig, agent: string, signal?: AbortSignal): Promise<void> {
   const tracked = ctx.state.get(KV_GITLAB.mrState) ?? {}
   const open = new Set<string>()
   for (const ticket of ctx.tickets.open()) {
@@ -305,12 +343,28 @@ async function pollTicketMrs(ctx: SourceContext, config: GitlabConfig, signal?: 
   }
   for (const iid of open) {
     if (signal?.aborted) throw new Error('The GitLab Source stopped during the poll')
-    const mr = MrSchema.parse(await api(ctx, config, `projects/${enc(config.project)}/merge_requests/${iid}`, signal))
+    let mr: GitlabMr
+    try {
+      mr = MrSchema.parse(await api(ctx, config, `projects/${enc(config.project)}/merge_requests/${iid}`, signal))
+    } catch (error) {
+      // A 404 means a followed thread that is no longer an existing MR (deleted, or an Issue number followed
+      // by mistake): the followed MR has ended, which closes the tickets that follow it.
+      if (!gone(error)) throw error
+      ctx.tickets.threadClosed({ source: SOURCE, id: iid }, 'closed', new Date().toISOString())
+      delete tracked[iid]
+      ctx.state.set(KV_GITLAB.approvals(iid), undefined)
+      continue
+    }
     tracked[iid] = mr.state
-    if (mr.state === 'opened') continue
-    ctx.tickets.threadClosed({ source: SOURCE, id: iid }, mr.state === 'merged' ? 'merged' : 'closed',
-      mr.merged_at ?? mr.closed_at ?? new Date().toISOString())
-    delete tracked[iid]
+    if (mr.state !== 'opened' && mr.state !== 'locked') {
+      ctx.tickets.threadClosed({ source: SOURCE, id: iid }, mr.state === 'merged' ? 'merged' : 'closed',
+        mr.merged_at ?? mr.closed_at ?? new Date().toISOString())
+      delete tracked[iid]
+      ctx.state.set(KV_GITLAB.approvals(iid), undefined)
+      continue
+    }
+    try { await pollApprovals(ctx, config, agent, Number(iid), signal) }
+    catch (error) { if (!gone(error)) throw error }
   }
   for (const iid of Object.keys(tracked)) if (!open.has(iid)) delete tracked[iid]
   ctx.state.set(KV_GITLAB.mrState, tracked)
