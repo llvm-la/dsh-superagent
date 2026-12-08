@@ -4,9 +4,11 @@
  * `updated_after`; subscribed Threads read their notes; followed MRs close their Tickets on merge or close.
  * Approvals of followed open MRs are polled: a human approval becomes a Trigger on the MR thread (the review
  * verdict, as GitHub review events are), and a new push clears GitLab approvals, which re-arms the review round.
- * MR binding/claim rules live in `gitlab-mr.ts` (the analogue of `github-pull.ts`). Skeleton scope: no pipeline
- * CI yet (`observeCi` keeps its admission row but is not polled), notes are flat (no discussion threads), and
- * no cross-project MRs. Split into trigger/channel/loop modules as it grows. */
+ * MR threads read the discussions API, so diff notes render their file:line (as GitHub inline review comments do)
+ * and replies nest in the reviewer's discussion thread; 16.6's plain notes API carries neither discussion ids nor
+ * positions. MR binding/claim rules live in `gitlab-mr.ts` (the analogue of `github-pull.ts`). Skeleton scope:
+ * no pipeline CI yet (`observeCi` keeps its admission row but is not polled), and no cross-project MRs.
+ * Split into trigger/channel/loop modules as it grows. */
 import { z } from 'zod'
 import type { Context } from '@deepseek-ai/cordis'
 import { key, type ChannelRef, type OutboundMessage, type ScopeResult, type Thread, type Trigger } from '../core/index.ts'
@@ -64,7 +66,19 @@ const NoteSchema = z.looseObject({
   id: z.number(), body: z.string().nullish(), author: UserSchema, system: z.boolean().nullish(),
   created_at: z.string(), updated_at: z.string().nullish(),
 })
-export type GitlabNote = z.infer<typeof NoteSchema>
+/** Where a diff note sits: the reviewed file and line (the analogue of GitHub's `path`/`line`); no hunk text. */
+const PositionSchema = z.looseObject({
+  new_path: z.string().nullish(), old_path: z.string().nullish(),
+  new_line: z.number().nullish(), old_line: z.number().nullish(),
+})
+/** A note as returned inside a discussion: the same note plus where it sits in the diff, resolvable state. */
+const DiscussionNoteSchema = NoteSchema.extend({
+  position: PositionSchema.nullish(), resolvable: z.boolean().nullish(), resolved: z.boolean().nullish(),
+})
+/** One discussion: a reply thread on an Issue or MR; its `id` is the target for threaded replies. */
+const DiscussionSchema = z.looseObject({ id: z.string(), notes: z.array(DiscussionNoteSchema) })
+/** A GitLab note enriched by the discussion it lives in (16.6's notes API lacks `discussion_id`). */
+export type GitlabNote = z.infer<typeof DiscussionNoteSchema> & { discussionId?: string }
 /** A todo, GitLab's analogue of a notification; `target` names the Issue or MR it is about. */
 const TodoSchema = z.looseObject({
   id: z.number(), action_name: z.string().nullish(), target_type: z.string().nullish(),
@@ -75,10 +89,12 @@ const TodoSchema = z.looseObject({
 export type GitlabTodo = z.infer<typeof TodoSchema>
 type Ref = { number: number; isMr: boolean }
 
-/** The GitLab reply address: an Issue's or merge request's conversation, with the project it lives in. */
-export const gitlabChannel = (ref: Ref, project: string, url?: string): ChannelRef =>
+/** The GitLab reply address: an Issue's or merge request's conversation, with the project it lives in;
+ * `discussionId` targets a discussion thread so replies nest under the reviewed comment. */
+export const gitlabChannel = (ref: Ref, project: string, url?: string, discussionId?: string): ChannelRef =>
   ({ source: SOURCE, thread: `gitlab:${ref.number}`,
-    address: { number: String(ref.number), kind: ref.isMr ? 'mr' : 'issue', project, ...(url ? { url } : {}) } })
+    address: { number: String(ref.number), kind: ref.isMr ? 'mr' : 'issue', project,
+      ...(url ? { url } : {}), ...(discussionId ? { discussionId } : {}) } })
 /** GitLab mentions are `@username` word-bounded, case-insensitive. */
 const mentions = (text: string, username: string): boolean =>
   new RegExp(`(?:^|[^a-zA-Z0-9_@])@${escapeRegExp(username)}(?![a-zA-Z0-9_-])`, 'i').test(text)
@@ -115,17 +131,28 @@ export function mrTrigger(mr: GitlabMr, agent: string, project: string): Trigger
     meta: { kind: 'mr', number: mr.iid, branch: mr.source_branch, project } }
 }
 
-/** The Trigger of one note; the agent's own notes produce none unless they start by mentioning the agent. */
+/** The Trigger of one note; the agent's own notes produce none unless they start by mentioning the agent.
+ * A diff note renders its file and line first (as a GitHub inline review comment does), and carries its
+ * discussion id so replies nest in the reviewer's thread. */
 export function noteTrigger(note: GitlabNote, ref: Ref, agent: string, project: string): Trigger | undefined {
   const self = selfRequest(note.body, agent)
   if (sameName(note.author.username, agent) && !self) return undefined
   const at = note.updated_at ?? note.created_at
+  const place = note.position ? reviewPlace(note.position) : ''
   return { id: key('gitlab-note', ref.isMr ? 'mr' : 'issue', String(ref.number), String(note.id), at), source: SOURCE,
     threads: [{ source: SOURCE, id: String(ref.number) }], ...authorOf(note.author, agent, self), at,
-    text: note.body ?? '',
+    text: [place, note.body ?? ''].filter(Boolean).join('\n\n'),
     ...(mentions(note.body ?? '', agent) ? { addressed: 'mention' as const } : {}),
-    channel: gitlabChannel(ref, project),
-    meta: { kind: 'comment', number: ref.number, noteId: note.id, mr: ref.isMr, project } }
+    channel: gitlabChannel(ref, project, undefined, note.discussionId),
+    meta: { kind: 'comment', number: ref.number, noteId: note.id, ...(note.discussionId ? { discussionId: note.discussionId } : {}),
+      mr: ref.isMr, project } }
+}
+
+/** Formats a diff note's file:line; `/dev/null` marks a deleted (old-only) path, so the old path wins there. */
+export function reviewPlace(position: { new_path?: string | null; old_path?: string | null; new_line?: number | null; old_line?: number | null }): string {
+  const path = position.new_path && position.new_path !== '/dev/null' ? position.new_path : position.old_path
+  const line = position.new_line ?? position.old_line
+  return path ? `${path}${line != null ? `:${line}` : ''}` : ''
 }
 
 export const enc = (project: string): string => project.includes('/') ? encodeURIComponent(project) : project
@@ -153,10 +180,12 @@ function scopeOf(kind: string, meta: Record<string, unknown>, config: GitlabConf
   return { listened: true, observed: row !== undefined && observed, ...(row ? { row } : {}) }
 }
 
-/** Reads notes oldest first past the cursor; system notes advance the cursor but never become Triggers. */
-async function readNotes(ctx: SourceContext, config: GitlabConfig, ref: Ref, agent: string, after: number,
+/** Notes of one thread past the cursor; MR threads read the discussions API (for discussion ids and diff
+ * positions), Issue threads stay on the plain notes API. */
+export async function readNotes(ctx: SourceContext, config: GitlabConfig, ref: Ref, agent: string, after: number,
   signal?: AbortSignal): Promise<{ count: number; last: number }> {
-  const type = ref.isMr ? 'merge_requests' : 'issues'
+  if (ref.isMr) return readMrDiscussions(ctx, config, ref, agent, after, signal)
+  const type = 'issues'
   let page = 1
   let count = 0
   let last = after
@@ -175,6 +204,34 @@ async function readNotes(ctx: SourceContext, config: GitlabConfig, ref: Ref, age
     if (notes.length < 100) break
   }
   return { count, last }
+}
+
+/** Notes of one MR thread through the discussions API — 16.6's notes API carries no `discussion_id`, and only
+ * discussions carry a diff note's `position`. Discussions come newest-first with no sort, so this sweeps every
+ * page, then delivers the notes past the cursor oldest first; system notes advance the cursor silently, and
+ * each Trigger carries its discussion id so replies land in the reviewer's thread. */
+async function readMrDiscussions(ctx: SourceContext, config: GitlabConfig, ref: Ref, agent: string, after: number,
+  signal?: AbortSignal): Promise<{ count: number; last: number }> {
+  const fresh: GitlabNote[] = []
+  let last = after
+  for (let page = 1;; page += 1) {
+    const items = await api(ctx, config,
+      `projects/${enc(config.project)}/merge_requests/${ref.number}/discussions?per_page=100&page=${page}`, signal) as unknown[]
+    const discussions = validItems(DiscussionSchema, items)
+    if (!discussions.length) break
+    for (const discussion of discussions) for (const note of discussion.notes) {
+      if (note.id > last) last = note.id
+      if (note.id > after) fresh.push({ ...note, discussionId: discussion.id })
+    }
+    if (discussions.length < 100) break
+  }
+  fresh.sort((a, b) => a.id - b.id)
+  for (const note of fresh) {
+    if (signal?.aborted) throw new Error('The GitLab Source stopped during the read')
+    const trigger = note.system ? undefined : noteTrigger(note, ref, agent, config.project)
+    if (trigger && trigger.text) await ctx.receive(trigger)
+  }
+  return { count: fresh.length, last }
 }
 
 /** One polling round: todos, then the observed streams, then the merge requests of open Tickets, then subscribed Threads,
@@ -409,20 +466,23 @@ async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
 const noteMarker = (id: string): string => `<!-- dsh-superagent:${id} -->`
 
 export async function sendNote(host: Pick<SourceContext, 'commands'> & { config?: Record<string, unknown> }, message: OutboundMessage): Promise<'sent' | 'gone'> {
-  const { number, kind, project } = message.channel.address
+  const { number, kind, project, discussionId } = message.channel.address
   if (!number || !project) throw new Error('Missing GitLab reply target')
   // The configured CLI (usually the wrapper signed in as the agent account); bare `glab` would act as
   // whatever account it finds and, without the wrapper's host pin, hit gitlab.com and answer 401.
   const cli = typeof host.config?.cli === 'string' && host.config.cli ? host.config.cli : 'glab'
   const type = kind === 'mr' ? 'merge_requests' : 'issues'
-  const path = `projects/${enc(project)}/${type}/${number}/notes`
+  const notes = `projects/${enc(project)}/${type}/${number}/notes`
+  // A reply to a reviewed comment nests into its discussion thread; a plain note lands at the top level.
+  const target = typeof discussionId === 'string' && discussionId
+    ? `projects/${enc(project)}/${type}/${number}/discussions/${discussionId}/notes` : notes
   try {
     // A 404 on the marker read means the target is deleted or inaccessible, which can never receive the note again.
-    const existing = JSON.parse(await host.commands.run(cli, ['api', `${path}?per_page=100&sort=desc`])) as { body?: string }[]
+    const existing = JSON.parse(await host.commands.run(cli, ['api', `${notes}?per_page=100&sort=desc`])) as { body?: string }[]
     if (existing.some(note => note.body?.includes(noteMarker(message.id)))) return 'sent'
     // glab api takes raw string fields with `-f`; gh's `--data-urlencode` is not a glab flag.
     await host.commands.run(cli, ['api', '--method', 'POST', '-f',
-      `body=${message.text}\n\n${noteMarker(message.id)}`, path])
+      `body=${message.text}\n\n${noteMarker(message.id)}`, target])
     return 'sent'
   } catch (error) {
     // GitLab answers 404 for a deleted or inaccessible target, which can never receive the note again.
