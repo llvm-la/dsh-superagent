@@ -180,43 +180,19 @@ function scopeOf(kind: string, meta: Record<string, unknown>, config: GitlabConf
   return { listened: true, observed: row !== undefined && observed, ...(row ? { row } : {}) }
 }
 
-/** Notes of one thread past the cursor; MR threads read the discussions API (for discussion ids and diff
- * positions), Issue threads stay on the plain notes API. */
+/** Notes of one thread (Issue or MR) past the cursor, read through the discussions API — the plain notes API
+ * on GitLab 16.6 carries neither `discussion_id` (needed to reply inside the asker's thread) nor a diff note's
+ * `position`. Discussions come newest-first with no sort, so this sweeps every page, then delivers the notes
+ * past the cursor oldest first; system notes advance the cursor silently, and each Trigger carries its
+ * discussion id so replies land where the person asked. */
 export async function readNotes(ctx: SourceContext, config: GitlabConfig, ref: Ref, agent: string, after: number,
   signal?: AbortSignal): Promise<{ count: number; last: number }> {
-  if (ref.isMr) return readMrDiscussions(ctx, config, ref, agent, after, signal)
-  const type = 'issues'
-  let page = 1
-  let count = 0
-  let last = after
-  for (;; page += 1) {
-    const items = await api(ctx, config,
-      `projects/${enc(config.project)}/${type}/${ref.number}/notes?sort=asc&per_page=100&page=${page}`, signal) as unknown[]
-    const notes = validItems(NoteSchema, items).filter(note => note.id > after)
-    if (!notes.length) break
-    for (const note of notes) {
-      if (signal?.aborted) throw new Error('The GitLab Source stopped during the read')
-      const trigger = note.system ? undefined : noteTrigger(note, ref, agent, config.project)
-      if (trigger && trigger.text) await ctx.receive(trigger)
-      count += 1
-      last = Math.max(last, note.id)
-    }
-    if (notes.length < 100) break
-  }
-  return { count, last }
-}
-
-/** Notes of one MR thread through the discussions API — 16.6's notes API carries no `discussion_id`, and only
- * discussions carry a diff note's `position`. Discussions come newest-first with no sort, so this sweeps every
- * page, then delivers the notes past the cursor oldest first; system notes advance the cursor silently, and
- * each Trigger carries its discussion id so replies land in the reviewer's thread. */
-async function readMrDiscussions(ctx: SourceContext, config: GitlabConfig, ref: Ref, agent: string, after: number,
-  signal?: AbortSignal): Promise<{ count: number; last: number }> {
+  const type = ref.isMr ? 'merge_requests' : 'issues'
   const fresh: GitlabNote[] = []
   let last = after
   for (let page = 1;; page += 1) {
     const items = await api(ctx, config,
-      `projects/${enc(config.project)}/merge_requests/${ref.number}/discussions?per_page=100&page=${page}`, signal) as unknown[]
+      `projects/${enc(config.project)}/${type}/${ref.number}/discussions?per_page=100&page=${page}`, signal) as unknown[]
     const discussions = validItems(DiscussionSchema, items)
     if (!discussions.length) break
     for (const discussion of discussions) for (const note of discussion.notes) {
