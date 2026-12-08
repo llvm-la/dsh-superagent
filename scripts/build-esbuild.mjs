@@ -21,12 +21,14 @@ await build({
 })
 
 // Mirrors the second tsdown config: the panel as one browser CJS file under the DSH module loader.
+// tsdown's `intro` (which defines `module`/`exports` for the factory body) has no esbuild equivalent —
+// it is prepended through the banner; without it the factory dies on `return module.exports`.
 await build({
   entryPoints: { client: 'src/client/index.tsx' },
   outdir: 'lib', bundle: true, format: 'cjs', platform: 'browser', target: 'es2022', sourcemap: false,
   external: ['react', 'react/jsx-runtime', 'react-dom'],
   loader: { '.css': 'text' },
-  banner: { js: 'window.__ModuleLoader__.load({ id: "dsh-superagent", factory: (require) => {' },
+  banner: { js: 'window.__ModuleLoader__.load({ id: "dsh-superagent", factory: (require) => {\nvar module = { exports: {} }; var exports = module.exports;' },
   footer: { js: 'return module.exports; } });' },
   logLevel: 'info',
 })
